@@ -1,0 +1,148 @@
+name: Build and test (Ant)
+
+# Axis 1.4 has no upstream GitHub Actions CI. This workflow follows the
+# project's own Ant build (build.xml / buildTest.xml): `ant compile` builds
+# build/lib/axis.jar and `ant junit` runs the JUnit PackageTests suites.
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Fully-qualified JUnit test class(es), space separated (empty = full `ant junit` suite)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANT_VERSION: 1.6.5
+      # Sun j2sdk 1.4.2_19 (the release jar was built by 1.4.2_08, Ant 1.6.5).
+      # Axis 1.4 does not compile against Java 6+ class libraries
+      # (ProjectResourceBundle.clearCache() clashes with the static final
+      # ResourceBundle.clearCache() added in Java 6), so a real 1.4 JDK is used.
+      JDK_IMAGE: jeffzou/jdk1.4:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Ant and optional build libraries
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: ~/axis-tools
+          key: axis-tools-${{ runner.os }}-ant-1.6.5-v2
+
+      - name: Download Ant and optional libraries
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/axis-tools/optlib
+          curl -fsSL https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz | tar -xz -C ~/axis-tools
+          M=https://repo1.maven.org/maven2
+          cd ~/axis-tools/optlib
+          # Optional components listed in build.xml's header; their presence
+          # decides which classes `ant compile` puts into axis.jar.
+          curl -fsSLO $M/junit/junit/3.8.1/junit-3.8.1.jar
+          curl -fsSLO $M/javax/servlet/servlet-api/2.3/servlet-api-2.3.jar
+          curl -fsSLO $M/javax/activation/activation/1.1/activation-1.1.jar
+          curl -fsSLO $M/javax/mail/mail/1.4/mail-1.4.jar
+          # JMS 1.1 API built for Java 1.4 (the 1.1.1 spec jar is Java 5 bytecode)
+          curl -fsSLO $M/geronimo-spec/geronimo-spec-jms/1.1-rc4/geronimo-spec-jms-1.1-rc4.jar
+          curl -fsSLO $M/castor/castor/0.9.5.3/castor-0.9.5.3.jar
+          curl -fsSLO $M/bsf/bsf/2.3.0/bsf-2.3.0.jar
+          curl -fsSLO $M/commons-net/commons-net/1.4.1/commons-net-1.4.1.jar
+
+      - name: Set up Ant, JDK 1.4 image and the build classpath
+        run: |
+          set -euo pipefail
+          docker pull "$JDK_IMAGE"
+          # Ant 1.6.5's <junit> task needs junit.jar next to ant-junit.jar.
+          cp ~/axis-tools/optlib/junit-3.8.1.jar ~/axis-tools/apache-ant-${ANT_VERSION}/lib/junit.jar
+          # build.xml puts every lib/**/*.jar on the compile and test classpath.
+          mkdir -p lib/optional /tmp/stubs/src/com/sun/jimi/core
+          cp ~/axis-tools/optlib/*.jar lib/optional/
+          # Sun Jimi (used by JimiIO, which the public jar ships) is not
+          # published anywhere; the release had it on its classpath. A
+          # compile-only stub with the same signatures lets JimiIO compile; the
+          # stub lives in lib/ and never enters axis.jar.
+          cat > /tmp/stubs/src/com/sun/jimi/core/Jimi.java <<'EOF'
+          package com.sun.jimi.core;
+          public class Jimi {
+              public static void putImage(String id, java.awt.Image image, java.io.OutputStream os) throws Exception {
+                  throw new UnsupportedOperationException("Jimi stub");
+              }
+              public static java.awt.Image getImage(java.io.InputStream in) {
+                  throw new UnsupportedOperationException("Jimi stub");
+              }
+          }
+          EOF
+          cat > /tmp/axis-run.sh <<'EOF'
+          #!/bin/bash
+          # Runs a command inside the JDK 1.4.2 image with Ant 1.6.5 on PATH.
+          exec docker run --rm -v "$GITHUB_WORKSPACE:/w" -v "$HOME/axis-tools:/tools" -v /tmp/stubs:/stubs -w /w \
+            -e ANT_HOME=/tools/apache-ant-1.6.5 -e ANT_OPTS=-Xmx768m \
+            "$JDK_IMAGE" bash -c 'export PATH=$ANT_HOME/bin:$JAVA_HOME/bin:$PATH; set -e; '"$1"
+          EOF
+          chmod +x /tmp/axis-run.sh
+          /tmp/axis-run.sh 'mkdir -p /stubs/classes && javac -nowarn -source 1.3 -target 1.3 -d /stubs/classes $(find /stubs/src -name "*.java") && jar cf lib/optional/compile-stubs.jar -C /stubs/classes . && java -version && ant -version'
+
+      - name: Build axis.jar (ant compile)
+        run: |
+          set -euo pipefail
+          /tmp/axis-run.sh 'ant compile'
+          mkdir -p dist
+          cp build/lib/axis.jar dist/axis-1.4.jar
+          unzip -l dist/axis-1.4.jar | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: axis-jar
+          path: dist/axis-1.4.jar
+          if-no-files-found: error
+
+      - name: Test (ant junit)
+        if: ${{ inputs.test-filter == '' }}
+        run: |
+          set -euo pipefail
+          # haltonfailure is turned off only so every PackageTests suite runs
+          # and reports in one pass; the summary step below fails the job on
+          # any failure or error.
+          mkdir -p test-reports
+          /tmp/axis-run.sh 'ant -Dtest.functional.fail=no junit'
+
+      - name: Test (selected classes)
+        if: ${{ inputs.test-filter != '' }}
+        run: |
+          set -euo pipefail
+          /tmp/axis-run.sh 'ant buildJunit
+            CP="build/classes:$(find lib test/lib -name "*.jar" | tr "\n" ":")$ANT_HOME/lib/junit.jar"
+            rc=0
+            for t in ${{ inputs.test-filter }}; do
+              java -cp "$CP" junit.textui.TestRunner "$t" || rc=1
+            done
+            exit $rc'
+
+      - name: Test summary
+        if: ${{ always() && inputs.test-filter == '' }}
+        run: |
+          python3 - <<'EOF'
+          import glob, sys, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("test-reports/TEST-*.xml"))
+          tot = fail = err = 0
+          bad = []
+          for f in files:
+              r = ET.parse(f).getroot()
+              t, fl, e = int(r.get("tests", 0)), int(r.get("failures", 0)), int(r.get("errors", 0))
+              tot += t; fail += fl; err += e
+              print(f"{r.get('name')}: tests={t} failures={fl} errors={e}")
+              for tc in r.iter("testcase"):
+                  for k in ("failure", "error"):
+                      x = tc.find(k)
+                      if x is not None:
+                          bad.append(f"{k.upper()}: {tc.get('classname')}.{tc.get('name')}: {(x.get('message') or '')[:300]}")
+          for b in bad:
+              print(b)
+          print("EXCLUDED (removed from test/client/PackageTests.java, version patch): test.client.TestCall.testWeatherService - calls the defunct public service live.capescience.com (needs internet)")
+          print(f"TOTAL: {len(files)} suites, tests run: {tot}, passed: {tot-fail-err}, failures: {fail}, errors: {err}, skipped: 0 (JUnit 3.8 has no skip mechanism)")
+          sys.exit(1 if (fail or err or tot == 0) else 0)
+          EOF

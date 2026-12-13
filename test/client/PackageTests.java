@@ -15,7 +15,9 @@ public class PackageTests
     {
         TestSuite suite = new TestSuite("All Axis Call tests");
 
-        suite.addTest(TestCall.suite());
+        // TestCall (testWeatherService) excluded for the sealed build: it calls the
+        // public live.capescience.com GlobalWeather service, which no longer exists.
+        // suite.addTest(TestCall.suite());
         suite.addTest(TestAsyncCall.suite());
         return suite;
     }
